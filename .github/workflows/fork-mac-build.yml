@@ -1,0 +1,118 @@
+# Fork: builds unsigned (ad-hoc signed) macOS installers and attaches them to a
+# release of mike-rowley/openwhispr-desktop. Upstream's workflows are disabled
+# on this fork because they need OpenWhispr's signing secrets; this is the only
+# one that runs. No Apple certificate, so no notarization and no auto-update.
+name: Fork Mac Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach to (e.g. v1.10.2-fork.6)"
+        required: true
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-mac-build-${{ inputs.tag || github.event.release.tag_name }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            label: apple-silicon
+          - arch: x64
+            label: intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install ffmpeg-static for target architecture
+        if: matrix.arch == 'x64'
+        run: |
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=x64 node node_modules/ffmpeg-static/install.js
+
+      - name: Compile macOS native helpers
+        run: |
+          npm run compile:globe -- --arch ${{ matrix.arch }}
+          npm run compile:fast-paste -- --arch ${{ matrix.arch }}
+          npm run compile:media-remote -- --arch ${{ matrix.arch }}
+          npm run compile:audio-tap -- --arch ${{ matrix.arch }}
+
+      - name: Download runtime binaries
+        run: |
+          node scripts/download-whisper-cpp.js --current --platform darwin --arch ${{ matrix.arch }}
+          node scripts/download-llama-server.js --current --platform darwin --arch ${{ matrix.arch }}
+          node scripts/download-sherpa-onnx.js --current --platform darwin --arch ${{ matrix.arch }}
+          node scripts/download-yt-dlp.js --current --platform darwin --arch ${{ matrix.arch }}
+          node scripts/download-qdrant.js --current --platform darwin --arch ${{ matrix.arch }}
+          node scripts/download-meeting-aec-helper.js --current --platform darwin --arch ${{ matrix.arch }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # Written here rather than committed, so any older release tag builds too.
+      # identity "-" signs ad-hoc: Apple Silicon refuses to run unsigned code,
+      # and ad-hoc needs no certificate. Hardened runtime is only for
+      # notarization, and with an ad-hoc signature it blocks loading helpers.
+      - name: Write unsigned mac config
+        run: |
+          cat > electron-builder.unsigned-mac.json <<'JSON'
+          {
+            "extends": "electron-builder.json",
+            "mac": { "identity": "-", "notarize": false, "hardenedRuntime": false }
+          }
+          JSON
+
+      - name: Build application (${{ matrix.arch }})
+        run: npm run build:mac -- --${{ matrix.arch }} --publish never --config electron-builder.unsigned-mac.json
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+          BRAND_FONTS_REQUIRED: "0"
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          VITE_AUTH_URL: https://auth.openwhispr.com
+
+      - name: Verify the packaged app
+        run: |
+          APP_PATH=$(ls -d dist/mac*/OpenWhispr.app | head -n1)
+          for bin in macos-audio-tap macos-globe-listener macos-fast-paste macos-mic-listener macos-text-monitor macos-media-remote; do
+            test -x "$APP_PATH/Contents/Resources/bin/$bin" || { echo "Missing in bundle: $bin"; exit 1; }
+          done
+          node scripts/verify-macos-parakeet.js "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          lipo -archs "$APP_PATH/Contents/MacOS/OpenWhispr"
+
+      - name: Attach the DMG to the release
+        run: |
+          DMG=$(ls dist/*.dmg | head -n1)
+          VERSION=$(node -p "require('./package.json').version")
+          OUT="dist/OpenWhispr-${VERSION}-mac-${{ matrix.label }}.dmg"
+          cp "$DMG" "$OUT"
+          shasum -a 256 "$OUT"
+          gh release upload "$RELEASE_TAG" "$OUT" --clobber --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
